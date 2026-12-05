@@ -4,6 +4,8 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const crypto = require('node:crypto');
 const path = require('node:path');
+const net = require('node:net');
+const dns = require('node:dns').promises;
 const express = require('express');
 const {
   DuckAIClient,
@@ -40,12 +42,35 @@ const envFile = process.env.PROXY_ENV_FILE || path.join(__dirname, '..', '.env')
 if (loadEnvFile(envFile)) console.log(`loaded env file: ${envFile}`);
 
 const PORT = Number(process.env.PORT || 8899);
-const HOST = process.env.HOST || '0.0.0.0';
+const HOST = process.env.HOST || '127.0.0.1';
 const OUTPUT_DIR = path.resolve(process.env.OUTPUT_DIR || path.join(__dirname, 'output'));
 const DEFAULT_MODEL_NAME = process.env.DUCK_MODEL || DEFAULT_MODEL;
 const CAPTCHA_SOLVER = process.env.CAPTCHA_SOLVER || 'http://127.0.0.1:9977/topk';
-const API_KEY = process.env.API_KEY || '';
 const PUBLIC_BASE_URL = process.env.PUBLIC_BASE_URL || '';
+const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+function loadOrCreateApiKey() {
+  const fromEnv = String(process.env.API_KEY || '').trim();
+  if (fromEnv) return { key: fromEnv, source: 'env' };
+  const file = path.resolve(process.env.API_KEY_FILE || path.join(__dirname, '..', 'data', 'api_key'));
+  try {
+    const saved = fs.readFileSync(file, 'utf8').trim();
+    if (saved) return { key: saved, source: file };
+  } catch (error) {}
+  const key = `sk-${crypto.randomBytes(24).toString('hex')}`;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, `${key}\n`, { mode: 0o600 });
+    return { key, source: `${file} (generated)` };
+  } catch (error) {
+    console.error(`[auth] failed to persist api key: ${error.message}`);
+    return { key, source: 'memory' };
+  }
+}
+
+const API_KEY_INFO = loadOrCreateApiKey();
+const API_KEY = API_KEY_INFO.key;
 const MAX_QUEUE = Math.max(1, Number(process.env.MAX_QUEUE || 20));
 const MAX_CONCURRENCY = Math.max(1, Number(process.env.MAX_CONCURRENCY || 2));
 const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS || 180000);
@@ -565,20 +590,85 @@ function contentText(content) {
     .join('\n');
 }
 
+function isPrivateIp(ip) {
+  if (net.isIPv4(ip)) {
+    const p = ip.split('.').map(Number);
+    if (p[0] === 0 || p[0] === 10 || p[0] === 127) return true;
+    if (p[0] === 169 && p[1] === 254) return true;
+    if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
+    if (p[0] === 192 && p[1] === 168) return true;
+    if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true;
+    if (p[0] === 198 && (p[1] === 18 || p[1] === 19)) return true;
+    if (p[0] === 192 && p[1] === 0 && p[2] === 0) return true;
+    if (p[0] >= 224) return true;
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    const lower = ip.toLowerCase();
+    if (lower === '::1' || lower === '::') return true;
+    if (lower.startsWith('fe80')) return true;
+    if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
+    if (lower.startsWith('::ffff:')) {
+      const v4 = lower.slice('::ffff:'.length);
+      if (net.isIPv4(v4)) return isPrivateIp(v4);
+    }
+    return false;
+  }
+  return true;
+}
+
+async function assertPublicImageHost(hostname) {
+  const host = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (!host) throw httpError(400, 'ERR_BAD_IMAGE', 'image url host is required');
+  if (net.isIP(host)) {
+    if (isPrivateIp(host)) throw httpError(400, 'ERR_BAD_IMAGE', 'image url host is not allowed');
+    return;
+  }
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    throw httpError(400, 'ERR_BAD_IMAGE', 'image url host is not allowed');
+  }
+  let addresses;
+  try {
+    addresses = await dns.lookup(host, { all: true });
+  } catch (error) {
+    throw httpError(400, 'ERR_BAD_IMAGE', 'failed to resolve image url host');
+  }
+  if (!addresses.length) throw httpError(400, 'ERR_BAD_IMAGE', 'failed to resolve image url host');
+  for (const entry of addresses) {
+    if (isPrivateIp(entry.address)) throw httpError(400, 'ERR_BAD_IMAGE', 'image url host is not allowed');
+  }
+}
+
 async function openAIImageInput(url) {
   const value = String(url || '').trim();
   if (!value) throw httpError(400, 'ERR_BAD_IMAGE', 'empty image url');
   if (/^data:image\//i.test(value)) return value;
   if (/^https?:\/\//i.test(value)) {
+    let parsed;
+    try {
+      parsed = new URL(value);
+    } catch (error) {
+      throw httpError(400, 'ERR_BAD_IMAGE', 'invalid image url');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw httpError(400, 'ERR_BAD_IMAGE', 'unsupported image url scheme');
+    }
+    await assertPublicImageHost(parsed.hostname);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30000);
     try {
-      const response = await fetch(value, { signal: controller.signal, redirect: 'follow' });
+      const response = await fetch(parsed.href, { signal: controller.signal, redirect: 'manual' });
+      if (response.status >= 300 && response.status < 400) {
+        throw httpError(400, 'ERR_BAD_IMAGE', 'image url redirects are not allowed');
+      }
       if (!response.ok) throw httpError(400, 'ERR_BAD_IMAGE', `failed to fetch image: ${response.status}`);
+      const length = Number(response.headers.get('content-length') || 0);
+      if (length > 20 * 1024 * 1024) throw httpError(400, 'ERR_BAD_IMAGE', 'image too large');
       const bytes = Buffer.from(await response.arrayBuffer());
       if (bytes.length > 20 * 1024 * 1024) throw httpError(400, 'ERR_BAD_IMAGE', 'image too large');
       const type = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-      const mime = /^image\//.test(type) ? type : detectImageMime(bytes) || 'image/jpeg';
+      const mime = /^image\//.test(type) ? type : detectImageMime(bytes);
+      if (!mime) throw httpError(400, 'ERR_BAD_IMAGE', 'remote url did not return an image');
       return `data:${mime};base64,${bytes.toString('base64')}`;
     } finally {
       clearTimeout(timer);
@@ -733,17 +823,21 @@ async function persistImages(images, prefix, includeBase64) {
   return saved;
 }
 
+function isBufferLike(value) {
+  return Buffer.isBuffer(value) || ArrayBuffer.isView(value) || value instanceof ArrayBuffer;
+}
+
 function asImageInput(item) {
   if (typeof item === 'string') return item;
   if (!item || typeof item !== 'object') return item;
-  if (item.path) return item.path;
+  if (item.type === 'image' && item.image) return item.image;
   if (item.dataUrl) return item.dataUrl;
   if (item.base64) {
     const mimeType = item.mimeType || 'image/jpeg';
     const base64 = String(item.base64).replace(/^data:[^;]+;base64,/, '');
     return `data:${mimeType};base64,${base64}`;
   }
-  if (item.data) return item.data;
+  if (isBufferLike(item.data)) return item.data;
   return item;
 }
 
@@ -753,9 +847,22 @@ function imageInputs(req) {
   const items = [];
   if (body.image !== undefined) items.push(body.image);
   if (Array.isArray(body.images)) items.push(...body.images);
-  if (body.imagePath) items.push(body.imagePath);
-  if (Array.isArray(body.imagePaths)) items.push(...body.imagePaths);
   return items.filter(Boolean).map(asImageInput);
+}
+
+// Only accept Buffer / data URL / public http(s) URL / raw base64.
+// Never treat a plain string as a local file path.
+async function normalizeReferenceInput(item) {
+  if (item == null) throw httpError(400, 'ERR_BAD_IMAGE', 'empty image');
+  if (isBufferLike(item)) return item;
+  const source = asImageInput(item);
+  if (isBufferLike(source)) return source;
+  if (typeof source !== 'string') throw httpError(400, 'ERR_BAD_IMAGE', 'unsupported image input');
+  const value = source.trim();
+  if (!value) throw httpError(400, 'ERR_BAD_IMAGE', 'empty image');
+  if (/^data:image\//i.test(value)) return value;
+  if (/^https?:\/\//i.test(value)) return openAIImageInput(value);
+  return `data:image/jpeg;base64,${value.replace(/\s+/g, '')}`;
 }
 
 const MAX_REFERENCE_IMAGES = 3;
@@ -837,7 +944,8 @@ async function generateImages(req, prompt, options = {}) {
   const model = options.model || DEFAULT_MODEL_NAME;
   const ratio = options.ratio || '';
   const finalPrompt = withAspectRatio(prompt, ratio);
-  const references = (options.images || []).map((item) => createImagePart(item));
+  const normalized = await Promise.all((options.images || []).map(normalizeReferenceInput));
+  const references = normalized.map((item) => createImagePart(item));
   const signal = options.signal;
   console.log(`[${req.id}] image start model=${model} count=${count} ratio=${ratio || 'auto'} refs=${references.length} prompt=${short(prompt)}`);
   const results = await enqueue(async () => {
@@ -885,7 +993,7 @@ const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', true);
 app.use((req, res, next) => {
-  res.set('Access-Control-Allow-Origin', '*');
+  res.set('Access-Control-Allow-Origin', CORS_ORIGIN);
   res.set('Access-Control-Allow-Headers', 'content-type, authorization, x-api-key, x-prompt');
   res.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   if (req.method === 'OPTIONS') return res.sendStatus(204);
@@ -905,11 +1013,16 @@ app.use((req, res, next) => {
   });
   next();
 });
+function safeEqual(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
 app.use((req, res, next) => {
-  if (!API_KEY) return next();
   const header = req.get('authorization') || '';
   const key = req.get('x-api-key') || header.replace(/^Bearer\s+/i, '');
-  if (key === API_KEY) return next();
+  if (key && safeEqual(key, API_KEY)) return next();
   return res.status(401).json({
     error: {
       message: 'invalid api key',
@@ -921,17 +1034,11 @@ app.use((req, res, next) => {
 });
 
 app.get('/health', (req, res) => {
-  const proxy = webPool ? null : client.proxyInfo;
   res.json({
     ok: true,
     uptime: process.uptime(),
     model: DEFAULT_MODEL_NAME,
     queue: { pending, active, waiting: waiting.length, max: MAX_QUEUE, concurrency: MAX_CONCURRENCY },
-    captchaSolver: CAPTCHA_SOLVER,
-    proxy: proxy
-      ? { host: proxy.host, port: proxy.port, secure: proxy.secure, sni: proxy.sni || process.env.CROXY_SNI || null }
-      : null,
-    ...(webPool ? { web: webPool.info } : {}),
   });
 });
 
@@ -1189,12 +1296,14 @@ app.post(
   }),
 );
 
+const GENERATED_FILE_RE = /^gen-\d+-[0-9a-f]{8}\.(?:jpg|jpeg|png|webp|gif)$/i;
+
 app.get('/files/:name', (req, res) => {
   const name = req.params.name;
-  if (name !== path.basename(name)) {
-    return res.status(400).json({ error: { message: 'invalid file name', type: 'invalid_request_error', code: 'ERR_BAD_REQUEST' } });
+  if (!GENERATED_FILE_RE.test(name) || name !== path.basename(name)) {
+    return res.status(404).json({ error: { message: 'file not found', type: 'invalid_request_error', code: 'ERR_NOT_FOUND' } });
   }
-  res.sendFile(name, { root: OUTPUT_DIR }, (error) => {
+  res.sendFile(name, { root: OUTPUT_DIR, dotfiles: 'deny' }, (error) => {
     if (error && !res.headersSent) {
       res.status(404).json({ error: { message: 'file not found', type: 'invalid_request_error', code: 'ERR_NOT_FOUND' } });
     }
@@ -1231,7 +1340,11 @@ app.use((error, req, res, next) => {
 const server = app.listen(PORT, HOST, async () => {
   console.log(`duckai-api listening on http://${HOST}:${PORT}`);
   console.log(`output dir: ${OUTPUT_DIR}`);
-  console.log(`default model: ${DEFAULT_MODEL_NAME} | captcha: ${CAPTCHA_SOLVER}`);
+  console.log(`default model: ${DEFAULT_MODEL_NAME}`);
+  console.log(`[auth] api key (${API_KEY_INFO.source}): ${API_KEY}`);
+  if (!LOOPBACK_HOSTS.has(HOST)) {
+    console.log('[security] listening on a non-loopback address; every request requires the API key. Put it behind TLS/reverse proxy for public use.');
+  }
   if (croxy && croxy.servers && croxy.servers[0]) {
     console.log(`croxy static server: ${croxy.servers[0].host}:${croxy.servers[0].port}`);
   } else {

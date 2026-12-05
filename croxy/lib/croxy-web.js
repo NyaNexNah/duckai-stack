@@ -1,9 +1,67 @@
 'use strict';
 
+const fs = require('node:fs');
+const path = require('node:path');
+const https = require('node:https');
 const { DuckAIError } = require('./errors');
 
-const DEFAULT_FRONT = 'https://www.croxy.network';
+const DEFAULT_FRONTS = [
+  'https://www.croxyproxy.com',
+  'https://www.croxyproxy.net',
+  'https://www.datatech.icu',
+  'https://croxy.network',
+  'https://croxyproxy.com',
+  'https://www.croxy.network',
+];
+const DEFAULT_LOCALES = ['ja', 'zh'];
+const DEFAULT_FALLBACK_IPS = [
+  { host: 'www.croxyproxy.com', ip: '172.67.158.52' },
+  { host: 'www.croxyproxy.com', ip: '104.21.90.167' },
+  { host: 'www.croxyproxy.net', ip: '104.21.3.12' },
+  { host: 'www.croxyproxy.net', ip: '172.67.130.3' },
+  { host: 'www.datatech.icu', ip: '188.114.97.0' },
+  { host: 'www.datatech.icu', ip: '188.114.96.0' },
+  { host: 'www.croxy.network', ip: '172.67.162.28' },
+  { host: 'www.croxy.network', ip: '104.21.10.16' },
+  { host: 'croxy.network', ip: '172.67.162.28' },
+  { host: 'croxyproxy.com', ip: '172.67.158.52' },
+];
 const DEFAULT_TARGET = 'https://duck.ai';
+const FRONT_CACHE_MS = 5 * 60 * 1000;
+
+function splitList(value) {
+  if (Array.isArray(value)) return value.map((item) => String(item).trim()).filter(Boolean);
+  return String(value || '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function normalizeOrigin(value) {
+  return String(value || '').trim().replace(/\/+$/, '');
+}
+
+function normalizeHost(value) {
+  return String(value || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/[/:].*$/, '');
+}
+
+function parseFallbackIps(value) {
+  const items = splitList(value);
+  if (items.length === 0) return DEFAULT_FALLBACK_IPS;
+  return items
+    .map((item) => {
+      const separator = item.includes('=') ? '=' : '@';
+      const index = item.indexOf(separator);
+      if (index === -1) return null;
+      const host = normalizeHost(item.slice(0, index));
+      const ip = item.slice(index + 1).trim();
+      return host && ip ? { host, ip } : null;
+    })
+    .filter(Boolean);
+}
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36';
 
@@ -57,13 +115,27 @@ function parseSelector(html) {
 
 class CroxyWebPool {
   constructor(options = {}) {
-    this.front = options.front || process.env.CROXY_WEB_FRONT || DEFAULT_FRONT;
+    const envFronts = splitList(process.env.CROXY_WEB_FRONTS);
+    const explicitFront = splitList(options.fronts || options.front || process.env.CROXY_WEB_FRONT);
+    const fronts = explicitFront.length > 0
+      ? explicitFront
+      : envFronts.length > 0
+        ? envFronts
+        : DEFAULT_FRONTS;
+    this.fronts = [...new Set(fronts.map(normalizeOrigin).filter(Boolean))];
+    const locales = splitList(options.locales || options.locale || process.env.CROXY_WEB_LOCALE);
+    this.locales = [...new Set((locales.length > 0 ? locales : DEFAULT_LOCALES).map((item) => item.replace(/^\/+|\/+$/g, '')))];
+    this.front = this.fronts[0];
+    this.locale = this.locales[0];
     this.targetOrigin = (options.targetOrigin || process.env.CROXY_WEB_TARGET || DEFAULT_TARGET).replace(/\/$/, '');
     this.size = Math.max(1, options.size == null ? 4 : Number(options.size));
     this.userAgent = options.userAgent || DEFAULT_UA;
     this.fetch = options.fetch || globalThis.fetch;
     this.dispatcher = options.dispatcher || null;
     this.timeout = options.timeout == null ? 20000 : Number(options.timeout);
+    this.probeTimeout = Math.max(1000, Number(options.probeTimeout || process.env.CROXY_WEB_PROBE_TIMEOUT || 10000));
+    this.fallbackIps = options.fallbackIps || parseFallbackIps(process.env.CROXY_WEB_IPS);
+    this.stateFile = options.stateFile || process.env.CROXY_WEB_STATE_FILE || path.join(process.cwd(), 'data', 'croxy_front.json');
     this.sessionTtlMs = options.sessionTtlMs == null ? 20 * 60 * 1000 : Number(options.sessionTtlMs);
     this.maxUses = options.maxUses == null ? 40 : Number(options.maxUses);
     this.debug =
@@ -75,6 +147,7 @@ class CroxyWebPool {
     this.sessions = [];
     this._front = null;
     this._frontAt = 0;
+    this._ipFallback = null;
     this._rr = 0;
     this._warming = null;
   }
@@ -91,7 +164,79 @@ class CroxyWebPool {
     };
   }
 
+  _rawHttps(ip, host, pathAndQuery, init = {}) {
+    const method = String(init.method || 'GET').toUpperCase();
+    let body = init.body;
+    if (body != null && !Buffer.isBuffer(body)) body = String(body);
+    const headers = this._headers(init.headers || {});
+    delete headers.host;
+    delete headers.Host;
+    headers.host = host;
+    if (body != null) headers['content-length'] = Buffer.byteLength(body);
+    const timeoutMs = Math.max(1000, Number(init.timeoutMs || this.timeout));
+    const signal = init.signal;
+    return new Promise((resolve, reject) => {
+      const request = https.request(
+        {
+          host: ip,
+          port: 443,
+          path: pathAndQuery,
+          method,
+          servername: host,
+          headers,
+          timeout: timeoutMs,
+        },
+        (response) => {
+          const chunks = [];
+          response.on('data', (chunk) => chunks.push(chunk));
+          response.on('end', () => resolve(this._wrapRawResponse(response.statusCode, response.headers, Buffer.concat(chunks))));
+        },
+      );
+      if (signal) {
+        const onAbort = () => request.destroy(new Error('aborted'));
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      }
+      request.on('timeout', () => request.destroy(new Error('timeout')));
+      request.on('error', reject);
+      if (body != null) request.write(body);
+      request.end();
+    });
+  }
+
+  _wrapRawResponse(status, rawHeaders, buffer) {
+    const headers = {};
+    for (const [name, value] of Object.entries(rawHeaders || {})) headers[name.toLowerCase()] = value;
+    const get = (name) => {
+      const value = headers[String(name).toLowerCase()];
+      return Array.isArray(value) ? value.join(', ') : value == null ? null : value;
+    };
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      headers: {
+        get,
+        getSetCookie: () => {
+          const value = headers['set-cookie'];
+          return Array.isArray(value) ? value : value ? [value] : [];
+        },
+      },
+      text: async () => buffer.toString('utf8'),
+      json: async () => JSON.parse(buffer.toString('utf8')),
+    };
+  }
+
   async _fetch(url, init = {}) {
+    const fallback = this._ipFallback;
+    if (fallback) {
+      let parsed = null;
+      try {
+        parsed = new URL(url);
+      } catch {}
+      if (parsed && parsed.hostname === fallback.host) {
+        return this._rawHttps(fallback.ip, fallback.host, `${parsed.pathname}${parsed.search}`, init);
+      }
+    }
     return this.fetch(url, {
       ...init,
       headers: this._headers(init.headers || {}),
@@ -100,43 +245,176 @@ class CroxyWebPool {
     });
   }
 
-  async _frontState(force = false) {
-    const age = Date.now() - this._frontAt;
-    if (!force && this._front && age < 5 * 60 * 1000) return this._front;
-    const response = await this._fetch(`${this.front}/_zh/`, { headers: { accept: 'text/html' } });
-    const html = await response.text();
-    const csrf = (html.match(/<input\s+name="csrf"\s+type="hidden"\s+value="([^"]*)"/) || [])[1];
-    if (!csrf) throw new DuckAIError('croxy csrf not found', { code: 'ERR_CROXY_WEB' });
-    const cookie = response.headers
-      .getSetCookie()
+  _cookieHeader(response) {
+    const getSetCookie = response.headers && response.headers.getSetCookie;
+    if (typeof getSetCookie !== 'function') return '';
+    return getSetCookie
+      .call(response.headers)
       .map((item) => item.split(';')[0])
       .join('; ');
-    this._front = { csrf, cookie };
-    this._frontAt = Date.now();
-    this._log(`front ready csrf=${csrf.slice(0, 8)}`);
-    return this._front;
+  }
+
+  _loadSavedFront() {
+    try {
+      const data = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
+      if (!data || typeof data.front !== 'string' || !data.front) return null;
+      const front = normalizeOrigin(data.front);
+      const locale = data.locale ? String(data.locale).replace(/^\/+|\/+$/g, '') : this.locales[0];
+      if (data.ip) {
+        const host = normalizeHost(data.host) || new URL(front).hostname;
+        return { front, locale, ip: String(data.ip), host };
+      }
+      return { front, locale };
+    } catch {
+      return null;
+    }
+  }
+
+  _persistSelection(selection) {
+    const payload = {
+      front: normalizeOrigin(selection.front),
+      locale: selection.locale || this.locales[0],
+      ...(selection.ip ? { ip: selection.ip, host: selection.host } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    const text = `${JSON.stringify(payload, null, 2)}\n`;
+    try {
+      fs.mkdirSync(path.dirname(this.stateFile), { recursive: true, mode: 0o700 });
+      let current = null;
+      try {
+        current = fs.readFileSync(this.stateFile, 'utf8');
+      } catch {}
+      if (current === text) return;
+      const temp = `${this.stateFile}.${process.pid}.tmp`;
+      fs.writeFileSync(temp, text, { mode: 0o600 });
+      fs.renameSync(temp, this.stateFile);
+      this._log(`saved front ${payload.front}/${payload.locale}${payload.ip ? ` via ${payload.ip}` : ''}`);
+    } catch (error) {
+      this._log(`failed to save front state: ${error.message}`);
+    }
+  }
+
+  async _probeFront(base, locale, ipEntry = null, parentSignal = null) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.probeTimeout);
+    const onAbort = () => controller.abort();
+    if (parentSignal) {
+      if (parentSignal.aborted) controller.abort();
+      else parentSignal.addEventListener('abort', onAbort, { once: true });
+    }
+    try {
+      const response = ipEntry
+        ? await this._rawHttps(ipEntry.ip, ipEntry.host, `/_${locale}/`, {
+            headers: { accept: 'text/html' },
+            signal: controller.signal,
+            timeoutMs: this.probeTimeout,
+          })
+        : await this.fetch(`${base}/_${locale}/`, {
+            headers: this._headers({ accept: 'text/html' }),
+            dispatcher: this.dispatcher || undefined,
+            signal: controller.signal,
+          });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const html = await response.text();
+      const csrf = (html.match(/<input\s+name="csrf"\s+type="hidden"\s+value="([^"]*)"/) || [])[1];
+      if (!csrf) throw new Error('csrf not found');
+      return { csrf, cookie: this._cookieHeader(response), base, locale };
+    } finally {
+      clearTimeout(timer);
+      if (parentSignal) parentSignal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  async _raceSelections(selections) {
+    if (!selections || selections.length === 0) return null;
+    const controller = new AbortController();
+    const attempts = selections.map(async (selection) => {
+      const base = normalizeOrigin(selection.front);
+      const locale = String(selection.locale || this.locales[0]).replace(/^\/+|\/+$/g, '');
+      const ipEntry = selection.ip
+        ? { ip: selection.ip, host: normalizeHost(selection.host) || new URL(base).hostname }
+        : null;
+      const state = await this._probeFront(base, locale, ipEntry, controller.signal);
+      controller.abort();
+      return { selection: { ...selection, front: base, locale }, state };
+    });
+    try {
+      return await Promise.any(attempts);
+    } catch (error) {
+      const errors = error && error.errors ? error.errors.map((item) => item.message) : [error.message];
+      this._log(`probe failed: ${[...new Set(errors)].join(' | ')}`);
+      return null;
+    }
+  }
+
+  async _frontState(force = false) {
+    const age = Date.now() - this._frontAt;
+    if (!force && this._front && age < FRONT_CACHE_MS) return this._front;
+    this._ipFallback = null;
+    const primary = this.locales[0];
+    const groups = [];
+    const saved = this._loadSavedFront();
+    if (saved) groups.push([saved]);
+    groups.push(this.fronts.map((front) => ({ front, locale: primary })));
+    groups.push(this.fallbackIps.map((entry) => ({ front: `https://${entry.host}`, locale: primary, ip: entry.ip, host: entry.host })));
+    for (const locale of this.locales.slice(1)) {
+      groups.push(this.fronts.map((front) => ({ front, locale })));
+      groups.push(this.fallbackIps.map((entry) => ({ front: `https://${entry.host}`, locale, ip: entry.ip, host: entry.host })));
+    }
+    const failures = [];
+    for (const group of groups) {
+      const result = await this._raceSelections(group);
+      if (!result) {
+        failures.push(`${group.length} candidates failed`);
+        continue;
+      }
+      const { selection, state } = result;
+      this.front = selection.front;
+      this.locale = selection.locale;
+      this._ipFallback = selection.ip ? { ip: selection.ip, host: normalizeHost(selection.host) || new URL(selection.front).hostname } : null;
+      this._front = state;
+      this._frontAt = Date.now();
+      this._persistSelection(selection);
+      this._log(`front ready ${this.front}/${this.locale}${selection.ip ? ` via ${selection.ip}` : ''} csrf=${state.csrf.slice(0, 8)}`);
+      return state;
+    }
+    throw new DuckAIError(`croxy front unavailable (${failures.join('; ')})`, { code: 'ERR_CROXY_WEB' });
   }
 
   async _loadServers(force = false) {
     const front = await this._frontState(force);
-    const response = await this._fetch(`${this.front}/_zh/servers`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/x-www-form-urlencoded',
-        cookie: front.cookie,
-        referer: `${this.front}/_zh/`,
-      },
-      body: new URLSearchParams({ url: `${this.targetOrigin}/`, csrf: front.csrf }),
-    });
+    let response;
+    try {
+      response = await this._fetch(`${this.front}/_${this.locale}/servers`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          cookie: front.cookie,
+          referer: `${this.front}/_${this.locale}/`,
+        },
+        body: new URLSearchParams({ url: `${this.targetOrigin}/`, csrf: front.csrf }),
+      });
+    } catch (error) {
+      this._frontAt = 0;
+      throw new DuckAIError(`croxy servers request failed: ${error.message}`, { code: 'ERR_CROXY_WEB' });
+    }
+    if (!response.ok) {
+      this._frontAt = 0;
+      throw new DuckAIError(`croxy servers request failed (HTTP ${response.status})`, { code: 'ERR_CROXY_WEB' });
+    }
     const html = await response.text();
-    const selector = parseSelector(html);
-    const cookie = response.headers
-      .getSetCookie()
-      .map((item) => item.split(';')[0])
-      .join('; ') || front.cookie;
+    let selector;
+    try {
+      selector = parseSelector(html);
+    } catch (error) {
+      this._frontAt = 0;
+      throw error;
+    }
+    const cookie = this._cookieHeader(response) || front.cookie;
     const state = { ...selector, cookie };
-    this._log(`servers=${selector.servers.length} front=${selector.frontOrigin}`);
+    this._log(`servers=${selector.servers.length} front=${this.front}/${this.locale}`);
     if (selector.servers.length === 0) {
+      this._frontAt = 0;
       throw new DuckAIError('croxy web proxy returned no servers', { code: 'ERR_CROXY_WEB' });
     }
     return state;
@@ -154,7 +432,7 @@ class CroxyWebPool {
       headers: {
         'content-type': 'application/x-www-form-urlencoded',
         cookie: state.cookie,
-        referer: `${this.front}/_zh/servers`,
+        referer: `${this.front}/_${this.locale}/servers`,
         origin: this.front,
       },
       body: new URLSearchParams({
@@ -247,16 +525,18 @@ class CroxyWebPool {
     const need = target - alive;
     const made = [];
     let index = 0;
-    const workerCount = Math.min(3, need);
+    const workerCount = Math.min(3, Math.max(1, candidates.length));
     const workers = Array.from({ length: workerCount }, async () => {
-      while (true) {
+      while (made.length < need) {
         const slot = index++;
-        if (slot >= need || slot >= candidates.length) return;
+        if (slot >= candidates.length) return;
         const server = candidates[slot];
         try {
           const session = await this._createSession(server, state);
-          made.push(session);
-          this.sessions.push(session);
+          if (made.length < need) {
+            made.push(session);
+            this.sessions.push(session);
+          }
         } catch (error) {
           this._log(`warm failed ${server.id}: ${error.message}`);
         }
@@ -305,6 +585,9 @@ class CroxyWebPool {
     return {
       enabled: true,
       front: this.front,
+      locale: this.locale,
+      fronts: this.fronts,
+      viaIp: this._ipFallback ? this._ipFallback.ip : null,
       targetOrigin: this.targetOrigin,
       size: this.size,
       sessions: this.sessions.map((session) => ({
@@ -326,4 +609,12 @@ function createCroxyWebPool(options = {}) {
   return new CroxyWebPool(options);
 }
 
-module.exports = { CroxyWebPool, createCroxyWebPool, parseSelector, decodeServerEntry };
+module.exports = {
+  CroxyWebPool,
+  createCroxyWebPool,
+  parseSelector,
+  decodeServerEntry,
+  DEFAULT_FRONTS,
+  DEFAULT_FALLBACK_IPS,
+  DEFAULT_LOCALES,
+};

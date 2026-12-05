@@ -34,7 +34,7 @@ echo "[start] captcha solver -> http://${CAPTCHA_HOST}:${CAPTCHA_PORT}"
 HOST="$CAPTCHA_HOST" PORT="$CAPTCHA_PORT" node captcha/server.js &
 CAP_PID=$!
 
-echo "[start] duck-main -> http://${HOST:-0.0.0.0}:${PORT:-8899}"
+echo "[start] duck-main -> http://${HOST:-127.0.0.1}:${PORT:-8899}"
 node duck-main/server.js &
 MAIN_PID=$!
 

@@ -13,7 +13,7 @@
 | 组件 | 目录 | 监听 | 作用 |
 | --- | --- | --- | --- |
 | 验证码求解 | `captcha/` | `127.0.0.1:9977` | 本地 ONNX 判鸭，仅供主服务调用 |
-| 主服务 | `duck-main/` | `0.0.0.0:8899`（可改） | OpenAI 兼容 chat + 图片生成 |
+| 主服务 | `duck-main/` | `127.0.0.1:8899`（默认，可改） | OpenAI 兼容 chat + 图片生成 |
 
 成功标志：`GET /health` 返回 `ok:true`，`GET /v1/models` 返回模型列表，且能完成一次对话和一次图片生成。
 
@@ -106,24 +106,50 @@ cp -n .env.example .env
 | 变量 | 说明 | 默认 |
 | --- | --- | --- |
 | `PORT` | 主服务端口 | `8899` |
-| `HOST` | 监听地址 | `0.0.0.0` |
-| `API_KEY` | 设了就要求鉴权；留空不鉴权 | 空 |
+| `HOST` | 监听地址（安全默认仅本机） | `127.0.0.1` |
+| `API_KEY` | 鉴权 key；留空则自动生成并保存到 `data/api_key`，**认证始终开启** | 空 |
 | `PUBLIC_BASE_URL` | 图片绝对 URL 的前缀，如 `http://1.2.3.4:8899` | 空 |
 | `DUCK_MODEL` | 默认模型 | `gpt-6-luna` |
-| `CAPTCHA_SOLVER` | 验证码服务地址 | `http://127.0.0.1:9977/topk` |
+| `CAPTCHA_SOLVER` | 验证码服务地址（应只监听本机） | `http://127.0.0.1:9977/topk` |
 | `MAX_CONCURRENCY` | 并发上游请求数 | `2` |
 | `CROXY_WEB` | `1` 使用 croxy 网页会话池 | `1` |
+| `CROXY_WEB_SIZE` | 预热的 croxy 会话数（并发大时调大） | `4` |
+| `CROXY_WEB_SPARE` | 备用会话数 | `2` |
+| `CROXY_WEB_PREWARM` | 启动时预热（`0` 关闭） | `1` |
+| `CORS_ORIGIN` | CORS 允许来源 | `*` |
 
-建议为公网部署设置 `API_KEY`：
+### 4.1 先询问用户并发量（AI 部署时必须做）
+
+部署前先问用户：「预计同时有多少并发请求？」再按回答设置预热会话数：
+
+| 并发档位 | `MAX_CONCURRENCY` | `CROXY_WEB_SIZE` | `CROXY_WEB_SPARE` |
+| --- | --- | --- | --- |
+| 低（1–2） | `2` | `2` | `1` |
+| 中（3–4） | `4` | `4` | `2` |
+| 高（5–8） | `8` | `6` | `3` |
+
+`CROXY_WEB_SIZE` 是启动时预热的 croxy 网页会话数量；并发大时调大（例如到 6）能明显减少排队和首次等待。改完写入 `.env`：
 
 ```bash
-# 生成一个随机 key 并写入 .env
-KEY="sk-$(openssl rand -hex 24)"
-grep -q '^API_KEY=' .env && sed -i "s|^API_KEY=.*|API_KEY=${KEY}|" .env || echo "API_KEY=${KEY}" >> .env
-echo "API_KEY=${KEY}"
+sed -i 's/^CROXY_WEB_SIZE=.*/CROXY_WEB_SIZE=6/' .env
+sed -i 's/^CROXY_WEB_SPARE=.*/CROXY_WEB_SPARE=3/' .env
+sed -i 's/^MAX_CONCURRENCY=.*/MAX_CONCURRENCY=8/' .env
 ```
 
-> 若服务器有公网域名，建议同时设置 `PUBLIC_BASE_URL=https://your.domain`。
+认证无需手动配置：首次启动会自动生成 key 并写入 `data/api_key`（权限 600）。若想自定义：
+
+```bash
+KEY="sk-$(openssl rand -hex 24)"
+grep -q '^API_KEY=' .env && sed -i "s|^API_KEY=.*|API_KEY=${KEY}|" .env || echo "API_KEY=${KEY}" >> .env
+```
+
+启动后读取实际 key：
+
+```bash
+cat data/api_key
+```
+
+> 公网部署：默认只监听 `127.0.0.1`。若确需直接对外，把 `HOST` 改成 `0.0.0.0`（认证仍然强制），并强烈建议前面加 Nginx + TLS。若服务器有公网域名，同时设置 `PUBLIC_BASE_URL=https://your.domain`。
 
 ---
 
@@ -139,8 +165,9 @@ bash start.sh
 
 ```
 [start] captcha solver -> http://127.0.0.1:9977
-[start] duck-main -> http://0.0.0.0:8899
-duckai-api listening on http://0.0.0.0:8899
+[start] duck-main -> http://127.0.0.1:8899
+duckai-api listening on http://127.0.0.1:8899
+[auth] api key (...): sk-xxxx
 ```
 
 按 `Ctrl+C` 停止，然后选择下面一种常驻方式。
@@ -191,23 +218,36 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
+### 5.5 方式 D：tmux（Termux / 临时调试，替代 nohup）
+
+不要用 `nohup ... &`；用 tmux 更稳、可随时回到会话看日志：
+
+```bash
+tmux new-session -d -s duckai -c "$PWD" 'bash start.sh'
+tmux attach -t duckai      # 进入看日志，Ctrl+b 再按 d 退出但不停止
+tmux ls                    # 查看会话
+tmux kill-session -t duckai
+```
+
 ---
 
 ## 6. 验证（必须全部通过再交付）
 
+认证始终开启，先取 key：
+
+```bash
+KEY=$(cat data/api_key)
+```
+
 ```bash
 # 1) 健康检查
-curl -s http://127.0.0.1:8899/health
+curl -s -H "Authorization: Bearer $KEY" http://127.0.0.1:8899/health
 
 # 2) 模型列表
-curl -s http://127.0.0.1:8899/v1/models
+curl -s -H "Authorization: Bearer $KEY" http://127.0.0.1:8899/v1/models
 ```
 
-若设置了 `API_KEY`，后续请求都加：
-
-```bash
--H "Authorization: Bearer $KEY"
-```
+> 无 key 或不带 header 会返回 `401 invalid api key`，这是预期行为。
 
 对话测试：
 
@@ -244,21 +284,24 @@ curl -s http://127.0.0.1:8899/v1/images/generations \
 
 ```python
 from openai import OpenAI
-client = OpenAI(base_url="http://127.0.0.1:8899/v1", api_key="<KEY或任意字符串>")
+KEY = open("data/api_key").read().strip()
+client = OpenAI(base_url="http://127.0.0.1:8899/v1", api_key=KEY)
 print(client.chat.completions.create(
     model="gpt-6-luna",
     messages=[{"role": "user", "content": "hello"}],
 ).choices[0].message.content)
 ```
 
-> 未设置 `API_KEY` 时，SDK 的 `api_key` 仍需随便填一个非空值。
-
 ---
 
 ## 7. 开放端口 / 反代（公网）
 
-- 若直接暴露：放行 TCP `8899`（`ufw allow 8899/tcp` 或云安全组）。
-- 若用 Nginx 反代，追加：
+默认只监听 `127.0.0.1`，无需开放端口。要对外提供服务，二选一：
+
+- **推荐：Nginx 反代**（主服务保持 `HOST=127.0.0.1`，只对公网开放 80/443），追加：
+- **直接暴露**（不推荐）：`.env` 改 `HOST=0.0.0.0` 后重启，并放行 TCP `8899`（`ufw allow 8899/tcp` 或云安全组）。认证已强制开启，但仍建议加 TLS。
+
+Nginx 配置：
 
 ```nginx
 location / {
@@ -281,8 +324,10 @@ location / {
 | 现象 | 排查 |
 | --- | --- |
 | 启动报 `Cannot find module 'express'` | 在仓库根目录执行 `npm install`（不是子目录） |
+| 所有请求 401 `invalid api key` | 带 `Authorization: Bearer $(cat data/api_key)`；key 由启动时自动生成 |
+| 浏览器能开但外部访问不到 | 默认 `HOST=127.0.0.1`，需反代或改 `HOST=0.0.0.0` |
 | 验证码求解报 `No module named onnxruntime` | `python3 -m pip install -r captcha/requirements.txt` |
-| `/health` 里 captcha 不通 / 对话 418 | 确认 `captcha` 进程在 9977：`curl 127.0.0.1:9977/health` |
+| 对话 418 | 确认 `captcha` 进程在 9977：`curl 127.0.0.1:9977/health` |
 | 图片一直 5xx / 内容策略 451 | 换提示词重试；查看日志确认是 croxy 还是上游拒绝 |
 | 端口被占用 | 改 `.env` 的 `PORT` 后重启 |
 | 首次请求很慢 | 正常，需预热 croxy 会话与 PoW |
@@ -291,7 +336,7 @@ location / {
 查看进程与端口：
 
 ```bash
-pm2 status
+pm2 status                  # 或: tmux ls
 ss -ltnp | grep -E '8899|9977'
 ```
 
@@ -299,9 +344,10 @@ ss -ltnp | grep -E '8899|9977'
 
 ## 9. 安全注意
 
-- 不要把 `.env`、`duck-main/output/`、日志提交进仓库。
-- 公网部署务必设置 `API_KEY`，或只监听 `127.0.0.1` 交给反代。
-- `captcha` 服务建议只监听 `127.0.0.1`，不要对公网开放 `9977`。
+- 认证始终开启；key 存于 `data/api_key`（600）或 `.env`。不要把 `.env`、`data/`、`duck-main/output/`、日志提交进仓库。
+- 默认只监听 `127.0.0.1`。公网请用 Nginx/TLS 反代；如必须直接暴露，改 `HOST=0.0.0.0` 并确认所有请求都带 key。
+- `captcha` 服务只监听 `127.0.0.1`，不要对公网开放 `9977`。
+- 接口不会读取本机文件路径；远程图片 URL 有 SSRF 防护（拒绝内网/回环、禁止重定向、必须是图片）。
 
 ---
 
@@ -311,9 +357,10 @@ ss -ltnp | grep -E '8899|9977'
 部署完成 ✅
 
 Base URL : http://<host>:8899/v1
-API Key  : <KEY 或「未启用」>
+API Key  : <data/api_key 的内容>
 模型     : gpt-6-luna（GET /v1/models 可查）
 进程管理 : pm2 / systemd / docker（已开机自启）
+监听方式 : 127.0.0.1（推荐反代）/ 0.0.0.0（直接暴露）
 
 对话：
 curl http://<host>:8899/v1/chat/completions \
