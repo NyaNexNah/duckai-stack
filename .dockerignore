@@ -1,0 +1,16 @@
+node_modules
+**/node_modules
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+duck-main/output
+duck-main/captcha-failures
+captcha-failures
+logs
+*.log
+__pycache__
+*.pyc
+.venv
+venv

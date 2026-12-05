@@ -1,0 +1,18 @@
+node_modules/
+.env
+.env.*
+!.env.example
+
+# runtime data
+duck-main/output/
+duck-main/captcha-failures/
+captcha-failures/
+data/
+logs/
+*.log
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/

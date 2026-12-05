@@ -1,0 +1,12 @@
+services:
+  duckai:
+    build: .
+    image: duckai-stack:latest
+    container_name: duckai-stack
+    ports:
+      - "8899:8899"
+    env_file:
+      - .env
+    restart: unless-stopped
+    volumes:
+      - ./duck-main/output:/app/duck-main/output
