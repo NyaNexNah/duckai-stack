@@ -999,13 +999,14 @@ async function sendImageResult(req, res, options) {
   });
   const includeBase64 = responseFormat === 'b64_json' || wantsBase64(req);
   const saved = await persistImages(result.images, options.prefix || 'gen', includeBase64);
-  const data = saved.map((item) =>
-    responseFormat === 'b64_json' ? { b64_json: item.base64 || '' } : { url: publicUrl(req, item.url) },
-  );
+  const data = saved.map((item) => {
+    const entry = responseFormat === 'b64_json' ? { b64_json: item.base64 || '' } : { url: publicUrl(req, item.url) };
+    if (result.text) entry.revised_prompt = result.text;
+    return entry;
+  });
   res.json({
     created: Math.floor(Date.now() / 1000),
     data,
-    ...(result.text ? { revised_prompt: result.text } : {}),
   });
 }
 
