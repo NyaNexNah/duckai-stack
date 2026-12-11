@@ -12,6 +12,7 @@
 
 - `POST /v1/chat/completions` — 对话，支持 `stream`、`tools` / `tool_calls`、`reasoning_content`
 - `POST /v1/images/generations` — 文生图 / 参考图生图，支持 `n`、`size`、`response_format`
+- `POST /v1/images/edits` — 图片编辑（multipart 上传 `image`，或 JSON 传 data URL/URL/base64），支持 `n`、`size`、`response_format`；暂不支持 `mask`
 - `GET /v1/models` — 模型列表
 - `GET /health` — 健康检查
 - `GET /files/:name` — 生成的图片静态文件

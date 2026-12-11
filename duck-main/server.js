@@ -7,6 +7,7 @@ const path = require('node:path');
 const net = require('node:net');
 const dns = require('node:dns').promises;
 const express = require('express');
+const Busboy = require('busboy');
 const {
   DuckAIClient,
   DuckAIPool,
@@ -79,6 +80,7 @@ const IMAGE_COOLDOWN_MS = Math.max(0, Number(process.env.IMAGE_COOLDOWN_MS || 20
 const IMAGE_RETRIES = Math.max(0, Number(process.env.IMAGE_RETRIES || 2));
 const IMAGE_RETRY_DELAY_MS = Math.max(0, Number(process.env.IMAGE_RETRY_DELAY_MS || 30000));
 const IMAGE_CACHE_MS = Math.max(0, Number(process.env.IMAGE_CACHE_MS || 60000));
+const MAX_UPLOAD_BYTES = Math.max(1024 * 1024, Number(process.env.MAX_UPLOAD_BYTES || 60 * 1024 * 1024));
 
 function resolveCroxy() {
   const host = process.env.CROXY_HOST;
@@ -987,6 +989,94 @@ function publicUrl(req, pathname) {
   return `${proto}://${host}${pathname}`;
 }
 
+async function sendImageResult(req, res, options) {
+  const responseFormat = options.responseFormat === 'b64_json' ? 'b64_json' : 'url';
+  const result = await generateImages(req, options.prompt, {
+    model: options.model,
+    count: options.count,
+    ratio: options.ratio,
+    images: options.references,
+  });
+  const includeBase64 = responseFormat === 'b64_json' || wantsBase64(req);
+  const saved = await persistImages(result.images, options.prefix || 'gen', includeBase64);
+  const data = saved.map((item) =>
+    responseFormat === 'b64_json' ? { b64_json: item.base64 || '' } : { url: publicUrl(req, item.url) },
+  );
+  res.json({
+    created: Math.floor(Date.now() / 1000),
+    data,
+    ...(result.text ? { revised_prompt: result.text } : {}),
+  });
+}
+
+function editImageValues(source) {
+  const values = [];
+  const add = (value) => {
+    if (value == null || value === '') return;
+    if (Array.isArray(value)) {
+      value.forEach(add);
+      return;
+    }
+    values.push(value);
+  };
+  add(source.image);
+  add(source.images);
+  add(source.image_url);
+  add(source.image_urls);
+  return values;
+}
+
+function readMultipart(req, maxBytes = MAX_UPLOAD_BYTES) {
+  return new Promise((resolve, reject) => {
+    let busboy;
+    try {
+      busboy = Busboy({
+        headers: req.headers,
+        limits: { fileSize: maxBytes, files: 8, fields: 50, parts: 60 },
+      });
+    } catch (error) {
+      reject(httpError(400, 'ERR_BAD_REQUEST', `invalid multipart body: ${error.message}`));
+      return;
+    }
+    const fields = {};
+    const files = [];
+    let total = 0;
+    let failure = null;
+    const fail = (error) => {
+      if (!failure) failure = error;
+    };
+    busboy.on('field', (name, value) => {
+      if (name) fields[name] = value;
+    });
+    busboy.on('file', (name, stream, info) => {
+      const chunks = [];
+      stream.on('data', (chunk) => {
+        total += chunk.length;
+        if (total > maxBytes) {
+          fail(httpError(413, 'ERR_PAYLOAD_TOO_LARGE', 'upload too large'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      stream.on('limit', () => fail(httpError(413, 'ERR_PAYLOAD_TOO_LARGE', `file ${info.filename || name} too large`)));
+      stream.on('error', (error) => fail(httpError(400, 'ERR_BAD_REQUEST', `upload error: ${error.message}`)));
+      stream.on('end', () => {
+        if (!failure) {
+          files.push({
+            field: name,
+            filename: info.filename || '',
+            mimeType: info.mimeType || '',
+            buffer: Buffer.concat(chunks),
+          });
+        }
+      });
+    });
+    busboy.on('error', (error) => fail(httpError(400, 'ERR_BAD_REQUEST', `multipart error: ${error.message}`)));
+    busboy.on('close', () => (failure ? reject(failure) : resolve({ fields, files })));
+    req.pipe(busboy);
+  });
+}
+
 /* ----------------------------------- express ----------------------------------- */
 
 const app = express();
@@ -1272,31 +1362,69 @@ app.post(
     if (!prompt) throw httpError(400, 'ERR_BAD_REQUEST', 'prompt is required');
     const references = imageInputs(req);
     assertReferenceLimit(references);
-    const model = openAIModel(body.model);
-    const responseFormat = body.response_format === 'b64_json' ? 'b64_json' : 'url';
-    const ratio = normalizeAspectRatio(body.aspect_ratio || body.aspectRatio || body.ratio) || sizeToRatio(body.size);
-    const result = await generateImages(req, prompt, {
-      model,
+    await sendImageResult(req, res, {
+      prompt,
+      references,
+      model: openAIModel(body.model),
+      responseFormat: body.response_format === 'b64_json' ? 'b64_json' : 'url',
+      ratio: normalizeAspectRatio(body.aspect_ratio || body.aspectRatio || body.ratio) || sizeToRatio(body.size),
       count: body.n,
-      ratio,
-      images: references,
-    });
-    const includeBase64 = responseFormat === 'b64_json' || wantsBase64(req);
-    const saved = await persistImages(result.images, 'gen', includeBase64);
-    const data = saved.map((item) =>
-      responseFormat === 'b64_json'
-        ? { b64_json: item.base64 || '' }
-        : { url: publicUrl(req, item.url) },
-    );
-    res.json({
-      created: Math.floor(Date.now() / 1000),
-      data,
-      ...(result.text ? { revised_prompt: result.text } : {}),
+      prefix: 'gen',
     });
   }),
 );
 
-const GENERATED_FILE_RE = /^gen-\d+-[0-9a-f]{8}\.(?:jpg|jpeg|png|webp|gif)$/i;
+app.post(
+  '/v1/images/edits',
+  route(async (req, res) => {
+    const multipart = Boolean(req.is('multipart/form-data'));
+    const parsed = multipart ? await readMultipart(req) : null;
+    const fields = parsed
+      ? parsed.fields
+      : req.body && !Buffer.isBuffer(req.body)
+        ? req.body
+        : {};
+    const prompt = String(
+      (typeof fields.prompt === 'string' && fields.prompt) || req.query.prompt || req.get('x-prompt') || '',
+    ).trim();
+    if (!prompt) throw httpError(400, 'ERR_BAD_REQUEST', 'prompt is required');
+    if (fields.mask || (parsed && parsed.files.some((item) => item.field === 'mask'))) {
+      throw httpError(400, 'ERR_UNSUPPORTED', 'mask is not supported; the whole reference image is used');
+    }
+    const imageFields = new Set(['image', 'image[]', 'images', 'images[]']);
+    const files = parsed ? parsed.files.filter((item) => imageFields.has(item.field)) : [];
+    let references;
+    if (files.length > 0) {
+      references = files.map((file) => {
+        if (!file.buffer || file.buffer.length === 0) throw httpError(400, 'ERR_BAD_IMAGE', 'empty image');
+        if (!detectImageMime(file.buffer)) {
+          throw httpError(400, 'ERR_BAD_IMAGE', `unsupported image: ${file.filename || file.field}`);
+        }
+        return file.buffer;
+      });
+    } else if (Buffer.isBuffer(req.body)) {
+      if (!detectImageMime(req.body)) throw httpError(400, 'ERR_BAD_IMAGE', 'unsupported image body');
+      references = [req.body];
+    } else {
+      references = editImageValues(fields).map(asImageInput);
+    }
+    if (references.length === 0) throw httpError(400, 'ERR_BAD_REQUEST', 'image is required');
+    assertReferenceLimit(references);
+    await sendImageResult(req, res, {
+      prompt,
+      references,
+      model: openAIModel(fields.model),
+      responseFormat: fields.response_format === 'b64_json' ? 'b64_json' : 'url',
+      ratio:
+        normalizeAspectRatio(fields.aspect_ratio || fields.aspectRatio || fields.ratio) ||
+        sizeToRatio(fields.size),
+      count: fields.n,
+      prefix: 'edit',
+    });
+  }),
+);
+
+const GENERATED_FILE_RE = /^(?:gen|edit)-\d+-[0-9a-f]{8}\.(?:jpg|jpeg|png|webp|gif)$/i;
 
 app.get('/files/:name', (req, res) => {
   const name = req.params.name;

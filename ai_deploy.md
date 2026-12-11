@@ -278,6 +278,20 @@ curl -s http://127.0.0.1:8899/v1/images/generations \
 
 期望返回 `data:[{url:"..."}]`；若请求带 `"response_format":"b64_json"` 则返回 `b64_json`。
 
+图片编辑测试（multipart 上传参考图；也支持 JSON 传 `image` 的 data URL / 公网 URL / base64）：
+
+```bash
+curl -s http://127.0.0.1:8899/v1/images/edits \
+  -H "Authorization: Bearer $KEY" \
+  -F "model=gpt-6-luna" \
+  -F "prompt=把背景改成海边日落" \
+  -F "image=@/path/to/input.jpg" \
+  -F "n=1" \
+  -F "size=1024x1024"
+```
+
+> 注意：暂不支持 `mask`（传了会返回 400）；编辑会把整张参考图作为上下文。
+
 > 注意：上游是 duck.ai，验证码与代理偶发失败属正常现象。图片生成可能需要数十秒，首次更慢。若返回 5xx，查看日志（`pm2 logs` 或 `journalctl -u duckai-stack`）后重试。
 
 ### 用 OpenAI SDK 验证
