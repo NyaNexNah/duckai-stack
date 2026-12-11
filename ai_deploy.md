@@ -290,7 +290,7 @@ curl -s http://127.0.0.1:8899/v1/images/edits \
   -F "size=1024x1024"
 ```
 
-> 注意：暂不支持 `mask`（传了会返回 400）；编辑会把整张参考图作为上下文。
+> `mask` 为尽力兼容模式：按遮罩做区域引导生成，再把结果回贴到原图（未遮罩区域保持原样）。默认按 OpenAI 语义（透明=可编辑）；若 mask 没有透明通道，则按亮度（白=可编辑）。可用 `mask_mode=alpha|luma|luma-inverse` 显式指定。
 
 > 注意：上游是 duck.ai，验证码与代理偶发失败属正常现象。图片生成可能需要数十秒，首次更慢。若返回 5xx，查看日志（`pm2 logs` 或 `journalctl -u duckai-stack`）后重试。
 

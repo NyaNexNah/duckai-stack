@@ -8,6 +8,7 @@ const net = require('node:net');
 const dns = require('node:dns').promises;
 const express = require('express');
 const Busboy = require('busboy');
+const Jimp = require('jimp');
 const {
   DuckAIClient,
   DuckAIPool,
@@ -998,7 +999,20 @@ async function sendImageResult(req, res, options) {
     images: options.references,
   });
   const includeBase64 = responseFormat === 'b64_json' || wantsBase64(req);
-  const saved = await persistImages(result.images, options.prefix || 'gen', includeBase64);
+  let images = result.images;
+  if (typeof options.composite === 'function') {
+    images = await Promise.all(
+      images.map(async (image) => {
+        try {
+          return await options.composite(Buffer.from(image.b64Image, 'base64'));
+        } catch (error) {
+          console.log(`[${req.id}] mask composite skipped: ${error.message}`);
+          return image;
+        }
+      }),
+    );
+  }
+  const saved = await persistImages(images, options.prefix || 'gen', includeBase64);
   const data = saved.map((item) => {
     const entry = responseFormat === 'b64_json' ? { b64_json: item.base64 || '' } : { url: publicUrl(req, item.url) };
     if (result.text) entry.revised_prompt = result.text;
@@ -1025,6 +1039,94 @@ function editImageValues(source) {
   add(source.image_url);
   add(source.image_urls);
   return values;
+}
+
+async function toImageBuffer(item, label = 'image') {
+  if (item == null) throw httpError(400, 'ERR_BAD_IMAGE', `${label} is empty`);
+  if (isBufferLike(item) && !Buffer.isBuffer(item)) item = Buffer.from(item);
+  if (Buffer.isBuffer(item)) return item;
+  const source = asImageInput(item);
+  if (Buffer.isBuffer(source)) return source;
+  if (typeof source !== 'string') throw httpError(400, 'ERR_BAD_IMAGE', `unsupported ${label}`);
+  const value = source.trim();
+  if (!value) throw httpError(400, 'ERR_BAD_IMAGE', `${label} is empty`);
+  if (/^data:/i.test(value)) {
+    const match = value.match(/^data:[^;,]+(?:;[^;,]+)*;base64,(.*)$/is);
+    if (!match) throw httpError(400, 'ERR_BAD_IMAGE', `${label} data url is not base64`);
+    return Buffer.from(match[1], 'base64');
+  }
+  if (/^https?:\/\//i.test(value)) return openAIImageInput(value);
+  return Buffer.from(value.replace(/\s+/g, ''), 'base64');
+}
+
+async function maskEditWeights(maskBuffer, width, height, mode = 'auto') {
+  let mask;
+  try {
+    mask = await Jimp.read(maskBuffer);
+  } catch {
+    throw httpError(400, 'ERR_BAD_MASK', 'mask is not a valid image');
+  }
+  mask.cover(width, height);
+  const data = mask.bitmap.data;
+  let hasAlpha = false;
+  for (let i = 3; i < data.length; i += 4) {
+    if (data[i] < 250) {
+      hasAlpha = true;
+      break;
+    }
+  }
+  const normalized = String(mode || 'auto').toLowerCase();
+  const weights = new Float32Array(width * height);
+  let editable = 0;
+  for (let i = 0, p = 0; i < data.length; i += 4, p += 1) {
+    const alpha = data[i + 3] / 255;
+    const luma = (0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]) / 255;
+    let weight;
+    if (normalized === 'alpha') weight = 1 - alpha;
+    else if (normalized === 'luma') weight = luma;
+    else if (normalized === 'luma-inverse' || normalized === 'inverse-luma') weight = 1 - luma;
+    else weight = hasAlpha ? 1 - alpha : luma;
+    weight = Math.max(0, Math.min(1, weight));
+    weights[p] = weight;
+    if (weight > 0) editable += 1;
+  }
+  if (editable === 0) throw httpError(400, 'ERR_BAD_MASK', 'mask has no editable area');
+  return weights;
+}
+
+async function buildMaskGuide(original, weights) {
+  const guide = original.clone();
+  const data = guide.bitmap.data;
+  for (let i = 0, p = 0; i < data.length; i += 4, p += 1) {
+    const tint = weights[p] * 0.55;
+    if (tint <= 0) continue;
+    data[i] = Math.round(data[i] * (1 - tint) + 255 * tint);
+    data[i + 1] = Math.round(data[i + 1] * (1 - tint) + 40 * tint);
+    data[i + 2] = Math.round(data[i + 2] * (1 - tint) + 40 * tint);
+  }
+  return guide.getBufferAsync(Jimp.MIME_PNG);
+}
+
+async function compositeMaskedImage(generatedBuffer, original, weights) {
+  const generated = await Jimp.read(generatedBuffer);
+  generated.cover(original.bitmap.width, original.bitmap.height);
+  const out = original.clone();
+  const target = out.bitmap.data;
+  const source = generated.bitmap.data;
+  for (let i = 0, p = 0; i < target.length; i += 4, p += 1) {
+    const weight = weights[p];
+    if (weight <= 0) continue;
+    if (weight >= 1) {
+      target[i] = source[i];
+      target[i + 1] = source[i + 1];
+      target[i + 2] = source[i + 2];
+      continue;
+    }
+    target[i] = Math.round(source[i] * weight + target[i] * (1 - weight));
+    target[i + 1] = Math.round(source[i + 1] * weight + target[i + 1] * (1 - weight));
+    target[i + 2] = Math.round(source[i + 2] * weight + target[i + 2] * (1 - weight));
+  }
+  return out.quality(92).getBufferAsync(Jimp.MIME_JPEG);
 }
 
 function readMultipart(req, maxBytes = MAX_UPLOAD_BYTES) {
@@ -1389,9 +1491,6 @@ app.post(
       (typeof fields.prompt === 'string' && fields.prompt) || req.query.prompt || req.get('x-prompt') || '',
     ).trim();
     if (!prompt) throw httpError(400, 'ERR_BAD_REQUEST', 'prompt is required');
-    if (fields.mask || (parsed && parsed.files.some((item) => item.field === 'mask'))) {
-      throw httpError(400, 'ERR_UNSUPPORTED', 'mask is not supported; the whole reference image is used');
-    }
     const imageFields = new Set(['image', 'image[]', 'images', 'images[]']);
     const files = parsed ? parsed.files.filter((item) => imageFields.has(item.field)) : [];
     let references;
@@ -1411,9 +1510,38 @@ app.post(
     }
     if (references.length === 0) throw httpError(400, 'ERR_BAD_REQUEST', 'image is required');
     assertReferenceLimit(references);
+    const maskFile = parsed ? parsed.files.find((item) => item.field === 'mask') : null;
+    const maskValue = maskFile ? maskFile.buffer : fields.mask;
+    let finalReferences = references;
+    let composite = null;
+    let finalPrompt = prompt;
+    if (maskValue) {
+      const maskBuffer = maskFile ? maskFile.buffer : await toImageBuffer(maskValue, 'mask');
+      if (!maskBuffer || maskBuffer.length === 0) throw httpError(400, 'ERR_BAD_MASK', 'empty mask');
+      if (!detectImageMime(maskBuffer)) throw httpError(400, 'ERR_BAD_MASK', 'unsupported mask image');
+      const baseBuffer = await toImageBuffer(references[0], 'image');
+      let original;
+      try {
+        original = await Jimp.read(baseBuffer);
+      } catch {
+        throw httpError(400, 'ERR_BAD_IMAGE', 'image is not a valid image');
+      }
+      const weights = await maskEditWeights(
+        maskBuffer,
+        original.bitmap.width,
+        original.bitmap.height,
+        fields.mask_mode || fields.maskMode,
+      );
+      const guide = await buildMaskGuide(original, weights);
+      finalReferences = [baseBuffer, guide, ...references.slice(1)].slice(0, MAX_REFERENCE_IMAGES);
+      finalPrompt = `${prompt}\n\nThe first reference image is the original. The second reference image marks the region to edit in red; only modify the red region and keep everything else unchanged.`;
+      composite = async (buffer) => ({
+        b64Image: (await compositeMaskedImage(buffer, original, weights)).toString('base64'),
+      });
+    }
     await sendImageResult(req, res, {
-      prompt,
-      references,
+      prompt: finalPrompt,
+      references: finalReferences,
       model: openAIModel(fields.model),
       responseFormat: fields.response_format === 'b64_json' ? 'b64_json' : 'url',
       ratio:
@@ -1421,6 +1549,7 @@ app.post(
         sizeToRatio(fields.size),
       count: fields.n,
       prefix: 'edit',
+      composite,
     });
   }),
 );
